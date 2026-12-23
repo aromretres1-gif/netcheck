@@ -1,0 +1,181 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/ua/netcheck
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'ua.netcheck'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'ua.netcheck'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.READ_PHONE_STATE"/>
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
+              <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+              <application android:label="Перевірка мережі"
+                  android:theme="@android:style/Theme.DeviceDefault">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/ua/netcheck/MainActivity.java <<'EOF'
+          package ua.netcheck;
+
+          import android.app.Activity;
+          import android.content.*;
+          import android.hardware.*;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.telephony.*;
+          import android.view.WindowManager;
+          import android.widget.*;
+          import java.text.SimpleDateFormat;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private final StringBuilder journal = new StringBuilder();
+              private TextView out;
+              private String last = "";
+
+              private final Runnable tick = new Runnable() {
+                  public void run() {
+                      show();
+                      handler.postDelayed(this, 5000);
+                  }
+              };
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setFitsSystemWindows(true);
+                  Button copy = new Button(this);
+                  copy.setText("Скопіювати звіт");
+                  copy.setOnClickListener(v -> ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE))
+                          .setPrimaryClip(ClipData.newPlainText("report", out.getText())));
+                  out = new TextView(this);
+                  out.setPadding(32, 32, 32, 32);
+                  out.setTextSize(16);
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.addView(out);
+                  root.addView(copy);
+                  root.addView(scroll);
+                  setContentView(root);
+                  requestPermissions(new String[]{
+                          android.Manifest.permission.READ_PHONE_STATE,
+                          android.Manifest.permission.ACCESS_FINE_LOCATION,
+                          android.Manifest.permission.ACCESS_COARSE_LOCATION}, 1);
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  handler.post(tick);
+              }
+
+              @Override
+              protected void onPause() {
+                  super.onPause();
+                  handler.removeCallbacks(tick);
+              }
+
+              private Integer signal(TelephonyManager tm) {
+                  List<CellInfo> cells = tm.getAllCellInfo();
+                  if (cells == null) return null;
+                  for (CellInfo c : cells) {
+                      if (!c.isRegistered()) continue;
+                      int v = Integer.MAX_VALUE;
+                      if (c instanceof CellInfoLte) v = ((CellInfoLte) c).getCellSignalStrength().getRsrp();
+                      else if (c instanceof CellInfoWcdma) v = ((CellInfoWcdma) c).getCellSignalStrength().getDbm();
+                      else if (c instanceof CellInfoGsm) v = ((CellInfoGsm) c).getCellSignalStrength().getDbm();
+                      else if (Build.VERSION.SDK_INT >= 29 && c instanceof CellInfoNr)
+                          v = ((CellInfoNr) c).getCellSignalStrength().getDbm();
+                      if (v < 0) return v;
+                  }
+                  return null;
+              }
+
+              private void show() {
+                  StringBuilder s = new StringBuilder();
+                  String status;
+                  try {
+                      TelephonyManager tm = (TelephonyManager) getSystemService(TELEPHONY_SERVICE);
+                      boolean airplane = Settings.Global.getInt(getContentResolver(),
+                              Settings.Global.AIRPLANE_MODE_ON, 0) == 1;
+                      ServiceState ss = tm.getServiceState();
+                      int state = ss == null ? -1 : ss.getState();
+                      Integer dbm = signal(tm);
+                      if (airplane) status = "Увімкнений режим польоту";
+                      else if (tm.getSimState() != TelephonyManager.SIM_STATE_READY)
+                          status = "SIM не готова: перевірте картку та лоток";
+                      else if (state == ServiceState.STATE_IN_SERVICE)
+                          status = (dbm != null && dbm <= -115) ? "Дуже слабкий сигнал" : "Мережа є";
+                      else if (state == ServiceState.STATE_EMERGENCY_ONLY) status = "Лише екстрені виклики";
+                      else status = "НЕМАЄ МЕРЕЖІ";
+                      s.append("Стан: ").append(status)
+                       .append("\nОператор: ").append(tm.getNetworkOperatorName())
+                       .append("\nСигнал: ").append(dbm == null ? "невідомо (увімкніть геолокацію)" : dbm + " dBm")
+                       .append("\nМобільні дані: ").append(tm.isDataEnabled() ? "увімкнені" : "вимкнені");
+                  } catch (SecurityException e) {
+                      status = "Немає дозволів";
+                      s.append("Дайте дозволи «Телефон» і «Місцезнаходження» в налаштуваннях");
+                  }
+                  Intent bat = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+                  if (bat != null) s.append("\nТемпература батареї: ")
+                          .append(bat.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10.0).append(" °C");
+                  if (!status.equals(last)) {
+                      journal.append(new SimpleDateFormat("dd.MM HH:mm:ss", Locale.US).format(new Date()))
+                             .append(" ").append(status).append("\n");
+                      last = status;
+                  }
+                  s.append("\n\nЖУРНАЛ:\n").append(journal).append("\nДАТЧИКИ:\n");
+                  SensorManager sm = (SensorManager) getSystemService(SENSOR_SERVICE);
+                  for (Sensor x : sm.getSensorList(Sensor.TYPE_ALL)) s.append("• ").append(x.getName()).append("\n");
+                  out.setText(s);
+              }
+          }
+          EOF
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: netcheck-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
